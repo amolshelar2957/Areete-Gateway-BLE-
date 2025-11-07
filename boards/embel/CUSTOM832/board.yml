@@ -1,0 +1,5 @@
+board:
+  name: CUSTOM832
+  vendor: EMBEL
+  socs:
+    - name: nrf52832

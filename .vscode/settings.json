@@ -1,0 +1,12 @@
+{
+    "files.associations": {
+        "reboot.h": "c",
+        "compare": "c",
+        "log.h": "c",
+        "time.h": "c",
+        "rtc.h": "c",
+        "mem_blocks.h": "c",
+        "heap_listener.h": "c"
+    },
+    "C_Cpp.errorSquiggles": "disabled"
+}
