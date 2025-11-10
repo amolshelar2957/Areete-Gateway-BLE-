@@ -1,0 +1,6 @@
+if BOARD_MY_CUSTOM_NRF52833
+
+config BT_CTLR
+	default BT
+
+endif # BOARD_MY_CUSTOM_NRF52833

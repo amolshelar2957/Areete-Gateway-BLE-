@@ -1,0 +1,73 @@
+// To get started, press Ctrl+Space to bring up the completion menu and view the available nodes.
+
+// You can also use the buttons in the sidebar to perform actions on nodes.
+// Actions currently available include:
+
+// * Enabling / disabling the node
+// * Adding the bus to a bus
+// * Removing the node
+// * Connecting ADC channels
+
+// For more help, browse the DeviceTree documentation at https://docs.zephyrproject.org/latest/guides/dts/index.html
+// You can also visit the nRF DeviceTree extension documentation at https://docs.nordicsemi.com/bundle/nrf-connect-vscode/page/guides/ncs_configure_app.html#devicetree-support-in-the-extension
+
+&gpio0 {
+    status = "okay";
+};
+
+
+
+ / {
+    chosen {
+        zephyr,console = &uart0;
+        nordic,nus-uart = &uart0;
+    };
+
+   /* nrf21540_tx_en: nrf21540-tx-en {
+        compatible = "nordic,gpio-pins";
+        gpios = <&gpio0 3 GPIO_ACTIVE_HIGH>;
+        status = "okay";
+    };
+    nrf21540_rx_en: nrf21540-rx-en {
+        compatible = "nordic,gpio-pins";
+        gpios = <&gpio0 28 GPIO_ACTIVE_HIGH>;
+        status = "okay";
+    };
+    nrf21540_pdn: nrf21540-pdn {
+        compatible = "nordic,gpio-pins";
+        gpios = <&gpio0 20 GPIO_ACTIVE_HIGH>;
+        status = "okay";
+    };
+    nrf21540_ant_sel: nrf21540-ant-sel {
+        compatible = "nordic,gpio-pins";
+        gpios = <&gpio0 2 GPIO_ACTIVE_HIGH>;
+        status = "okay";
+    };
+    nrf21540_mode: nrf21540-mode {
+        compatible = "nordic,gpio-pins";
+        gpios = <&gpio0 29 GPIO_ACTIVE_HIGH>;
+        status = "okay";
+    };*/
+
+    zephyr,user {
+        xtal_1_gpios = <&gpio0 0 GPIO_ACTIVE_LOW>;
+        xtal_2_gpios = <&gpio0 1 GPIO_ACTIVE_LOW>;
+    };
+
+    rtc_emul {
+        compatible = "zephyr,rtc-emul";
+        status = "okay";
+        label = "rtc_emul";
+        alarms-count = <1>;
+    };
+};
+
+
+/ {
+    aliases {
+        wdt0 = &wdt0;
+    };
+};
+&wdt0 {
+    status = "okay";
+};
