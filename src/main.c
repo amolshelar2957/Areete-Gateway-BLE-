@@ -98,6 +98,14 @@ struct bt_custom_client {
     uint16_t cccd_handle;
 };
 
+/* ===== ENHANCED CONNECTION REFERENCE TRACKING ===== */
+#define TRACK_CONN_REFS 1
+
+#if TRACK_CONN_REFS
+static int global_ref_count = 0;
+static struct bt_conn *last_ref_conn = NULL;
+static struct bt_conn *last_unref_conn = NULL;
+
 //static struct bt_custom_client my_custom_clients[MAX_CONNECTIONS];
 
 #define UART_RETRY_ATTEMPTS 3          // 3 retry attempts as requested
@@ -286,13 +294,7 @@ static bool is_allowed_address(const bt_addr_le_t *addr) {
     return false;
 }*/
 
-/* ===== ENHANCED CONNECTION REFERENCE TRACKING ===== */
-#define TRACK_CONN_REFS 1
 
-#if TRACK_CONN_REFS
-static int global_ref_count = 0;
-static struct bt_conn *last_ref_conn = NULL;
-static struct bt_conn *last_unref_conn = NULL;
 
 static struct bt_conn *dbg_bt_conn_ref(struct bt_conn *conn, const char *file, int line) {
     if (conn) {
@@ -300,13 +302,13 @@ static struct bt_conn *dbg_bt_conn_ref(struct bt_conn *conn, const char *file, i
                 conn, global_ref_count + 1, file, line);
         last_ref_conn = conn;
     } else {
-        LOG_ERR("❌ Attempted to ref NULL connection at %s:%d", file, line);
+        LOG_ERR(" Attempted to ref NULL connection at %s:%d", file, line);
     }
     
     struct bt_conn *result = bt_conn_ref(conn);
     if (result) {
         global_ref_count++;
-        LOG_DBG("📈 GLOBAL REF COUNT: %d", global_ref_count);
+        LOG_DBG(" GLOBAL REF COUNT: %d", global_ref_count);
     }
     return result;
 }
@@ -317,18 +319,18 @@ static void dbg_bt_conn_unref(struct bt_conn *conn, const char *file, int line) 
                 conn, global_ref_count - 1, file, line);
         last_unref_conn = conn;
     } else {
-        LOG_ERR("❌ Attempted to unref NULL connection at %s:%d", file, line);
+        LOG_ERR(" Attempted to unref NULL connection at %s:%d", file, line);
     }
     
     int before = global_ref_count;
     bt_conn_unref(conn);
     if (conn) {
         global_ref_count--;
-        LOG_DBG("📉 GLOBAL REF COUNT: %d", global_ref_count);
+        LOG_DBG(" GLOBAL REF COUNT: %d", global_ref_count);
     }
     
     if (global_ref_count < 0) {
-        LOG_ERR("💥 CRITICAL: Global ref count negative! Was %d, now %d", 
+        LOG_ERR(" CRITICAL: Global ref count negative! Was %d, now %d", 
                 before, global_ref_count);
     }
 }
@@ -1885,7 +1887,7 @@ static int uart_wait_for_ack(void) {
     return -ETIMEDOUT;
 }
 
-static int uart_send_stored_logs(void)
+/*static int uart_send_stored_logs(void)
 {
     /*LOG_INF("=== HEAP STATUS - UART SEND START ===");
     LOG_INF("Allocated: %zu, Freed: %zu, Current: %zu", 
@@ -1967,6 +1969,82 @@ static int uart_send_stored_logs(void)
     LOG_INF("Allocated: %zu, Freed: %zu, Current: %zu", 
            total_allocated, total_freed, total_allocated - total_freed);*/
    
+}*/
+
+static int uart_send_stored_logs(void)
+{
+    int err;
+    uint8_t read_buf[LOG_SIZE];
+    uint32_t current_addr = flash_state.flashlog_read_addr;
+    int logs_sent = 0;
+    int total_logs_in_flash = 0;
+    
+    // ✅ CALCULATE HOW MANY LOGS ARE ACTUALLY IN FLASH
+    if (flash_state.flash_logstorage_next_addr > current_addr) {
+        total_logs_in_flash = (flash_state.flash_logstorage_next_addr - current_addr) / LOG_SIZE;
+    }
+    
+    LOG_INF("Starting UART transmission: %d logs available (read: 0x%08X, write: 0x%08X)", 
+           total_logs_in_flash, current_addr, flash_state.flash_logstorage_next_addr);
+    
+    // ✅ SEND ALL AVAILABLE LOGS, NOT JUST 6
+    while (current_addr < flash_state.flash_logstorage_next_addr && logs_sent < total_logs_in_flash) {
+        // Read log from flash
+        err = flash_read(flash_dev, current_addr, read_buf, LOG_SIZE);
+        if (err) {
+            LOG_ERR("Failed to read log at 0x%08X: %d", current_addr, err);
+            return err;
+        }
+
+        // Send log via UART
+        LOG_INF("Sending log %d from 0x%08X", logs_sent + 1, current_addr);
+        
+        // Print first few bytes for debugging
+        LOG_INF("Log header: %02X %02X %02X %02X %02X %02X", 
+               read_buf[0], read_buf[1], read_buf[2], 
+               read_buf[3], read_buf[4], read_buf[5]);
+        
+        for (int i = 0; i < LOG_SIZE; i++) {
+            uart_poll_out(uart_dev, read_buf[i]);
+            if(i < 6) {
+                LOG_INF(" UART SEND : %02x", read_buf[i]);
+            }
+        }
+        
+        k_msleep(100); // Reduced delay
+        
+        logs_sent++;
+        
+        // Update read pointer
+        flash_state.flashlog_read_addr = current_addr + LOG_SIZE;
+        current_addr = flash_state.flashlog_read_addr;
+        
+        LOG_INF("Progress: %d/%d logs sent", logs_sent, total_logs_in_flash);
+    }
+    
+    LOG_INF("Successfully sent %d/%d logs via UART", logs_sent, total_logs_in_flash);
+    
+    // ✅ UPDATE FLASH PARAMETERS
+    int store_err = flash_params_store();
+    if (store_err) {
+        LOG_ERR("Failed to store flash params: %d", store_err);
+        return store_err;
+    }
+    
+    // ✅ IF ALL LOGS SENT, RESET FLASH POINTERS
+    if (flash_state.flashlog_read_addr >= flash_state.flash_logstorage_next_addr) {
+        LOG_INF("All logs sent - resetting flash pointers");
+        flash_state.flashlog_read_addr = FLASH_BASE_ADDR;
+        flash_state.flash_logstorage_next_addr = FLASH_BASE_ADDR;
+        flash_state.flash_datalog_write_count = 0;
+        
+        store_err = flash_params_store();
+        if (store_err) {
+            LOG_ERR("Failed to store reset flash params: %d", store_err);
+        }
+    }
+    
+    return 0;
 }
 
 void erase_flash_pages()
@@ -2468,7 +2546,7 @@ static void process_complete_data_for_connection(int conn_index)
             LOG_INF("*** Stored log %d/%d for connection %d ***", 
                    current_log_index_ram[conn_index], LOGS_PER_WRITE, conn_index);
             
-            // ✅ CRITICAL FIX: Check if buffer is full and trigger flash write
+            // CRITICAL FIX: Check if buffer is full and trigger flash write
             if (current_log_index_ram[conn_index] >= LOGS_PER_WRITE) {
                 LOG_INF("*** BUFFER FULL for connection %d - WRITING %d LOGS TO FLASH ***", 
                        conn_index, LOGS_PER_WRITE);
@@ -3492,12 +3570,12 @@ static void on_connected(struct bt_conn *conn, uint8_t err)
     if (err) {
         LOG_ERR("Failed to connect to %s (err 0x%02x - %s)", addr, err, bt_hci_err_to_str(err));
 
- // ✅ CRITICAL FIX: Clean up failed connection attempt
+ //  CRITICAL FIX: Clean up failed connection attempt
         if (conn_connecting == conn) {
             conn_connecting = NULL;  // Free the slot for new attempts
         }
         
-        // ✅ If we took any reference for this connection, release it
+        //  If we took any reference for this connection, release it
         int conn_index = find_connection_index(conn);
         if (conn_index >= 0) {
             LOG_INF("Cleaning up partially stored connection in slot %d", conn_index);
@@ -3536,7 +3614,7 @@ static void on_connected(struct bt_conn *conn, uint8_t err)
     conn_states[conn_index] = CONN_STATE_CONNECTED;
     conn_addresses[conn_index] = *bt_conn_get_dst(conn);
     connection_start_time[conn_index] = k_uptime_get();
-    // ✅ Clear connecting pointer
+    //  Clear connecting pointer
     if (conn_connecting == conn) {
         conn_connecting = NULL;
     }
@@ -3691,7 +3769,7 @@ static void on_disconnected(struct bt_conn *conn, uint8_t reason)
     if (conn_index >= 0) {
         LOG_INF("Disconnected: %s (slot %d, reason 0x%02x)", addr_str, conn_index, reason);
         
-        // ✅ Release the reference WE took in on_connected
+        //  Release the reference WE took in on_connected
         if (conn_pool[conn_index]) {
             bt_conn_unref(conn_pool[conn_index]);
             conn_pool[conn_index] = NULL;
@@ -4153,6 +4231,10 @@ handle_uart_start_frame_send();
  // nrf21540 documentation link : https://docs.nordicsemi.com/bundle/ncs-3.1.0/page/nrfxlib/mpsl/README.html#mpsl
  // last updated code : 26th SEP 2025, 12:35 PM  ***********
 
+/*//##################################################################################################################################
+1) Changes in the BT_CONN_REF AND BT_CONN_UNREF PART
+2) Changes is apply condition to cleanup device first and if not found unref then Reset it using System reset
+//##########################################################################################################################*/
 
  // Implementation need to done:
  /*
