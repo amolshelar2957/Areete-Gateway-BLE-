@@ -792,12 +792,12 @@ static int find_connection_index(struct bt_conn *conn)
     if (!conn) return -1;
     
     //k_mutex_lock(&conn_mutex, K_FOREVER);
-    for (int i = 0; i < MAX_CONNECTIONS; i++) {
+    /*for (int i = 0; i < MAX_CONNECTIONS; i++) {
         if (conn_pool[i] == conn) {
           //  k_mutex_unlock(&conn_mutex);
             return i;
         }
-    }
+    }*/
    // k_mutex_unlock(&conn_mutex);
     return -1;
 }
@@ -1887,7 +1887,8 @@ static int uart_wait_for_ack(void) {
     return -ETIMEDOUT;
 }
 
-/*static int uart_send_stored_logs(void)
+
+static int uart_send_stored_logs(void)
 {
     /*LOG_INF("=== HEAP STATUS - UART SEND START ===");
     LOG_INF("Allocated: %zu, Freed: %zu, Current: %zu", 
@@ -1969,83 +1970,7 @@ static int uart_wait_for_ack(void) {
     LOG_INF("Allocated: %zu, Freed: %zu, Current: %zu", 
            total_allocated, total_freed, total_allocated - total_freed);*/
    
-}*/
-
-static int uart_send_stored_logs(void)
-{
-    int err;
-    uint8_t read_buf[LOG_SIZE];
-    uint32_t current_addr = flash_state.flashlog_read_addr;
-    int logs_sent = 0;
-    int total_logs_in_flash = 0;
-    
-    // ✅ CALCULATE HOW MANY LOGS ARE ACTUALLY IN FLASH
-    if (flash_state.flash_logstorage_next_addr > current_addr) {
-        total_logs_in_flash = (flash_state.flash_logstorage_next_addr - current_addr) / LOG_SIZE;
-    }
-    
-    LOG_INF("Starting UART transmission: %d logs available (read: 0x%08X, write: 0x%08X)", 
-           total_logs_in_flash, current_addr, flash_state.flash_logstorage_next_addr);
-    
-    // ✅ SEND ALL AVAILABLE LOGS, NOT JUST 6
-    while (current_addr < flash_state.flash_logstorage_next_addr && logs_sent < total_logs_in_flash) {
-        // Read log from flash
-        err = flash_read(flash_dev, current_addr, read_buf, LOG_SIZE);
-        if (err) {
-            LOG_ERR("Failed to read log at 0x%08X: %d", current_addr, err);
-            return err;
-        }
-
-        // Send log via UART
-        LOG_INF("Sending log %d from 0x%08X", logs_sent + 1, current_addr);
-        
-        // Print first few bytes for debugging
-        LOG_INF("Log header: %02X %02X %02X %02X %02X %02X", 
-               read_buf[0], read_buf[1], read_buf[2], 
-               read_buf[3], read_buf[4], read_buf[5]);
-        
-        for (int i = 0; i < LOG_SIZE; i++) {
-            uart_poll_out(uart_dev, read_buf[i]);
-            if(i < 6) {
-                LOG_INF(" UART SEND : %02x", read_buf[i]);
-            }
-        }
-        
-        k_msleep(100); // Reduced delay
-        
-        logs_sent++;
-        
-        // Update read pointer
-        flash_state.flashlog_read_addr = current_addr + LOG_SIZE;
-        current_addr = flash_state.flashlog_read_addr;
-        
-        LOG_INF("Progress: %d/%d logs sent", logs_sent, total_logs_in_flash);
-    }
-    
-    LOG_INF("Successfully sent %d/%d logs via UART", logs_sent, total_logs_in_flash);
-    
-    // ✅ UPDATE FLASH PARAMETERS
-    int store_err = flash_params_store();
-    if (store_err) {
-        LOG_ERR("Failed to store flash params: %d", store_err);
-        return store_err;
-    }
-    
-    // ✅ IF ALL LOGS SENT, RESET FLASH POINTERS
-    if (flash_state.flashlog_read_addr >= flash_state.flash_logstorage_next_addr) {
-        LOG_INF("All logs sent - resetting flash pointers");
-        flash_state.flashlog_read_addr = FLASH_BASE_ADDR;
-        flash_state.flash_logstorage_next_addr = FLASH_BASE_ADDR;
-        flash_state.flash_datalog_write_count = 0;
-        
-        store_err = flash_params_store();
-        if (store_err) {
-            LOG_ERR("Failed to store reset flash params: %d", store_err);
-        }
-    }
-    
-    return 0;
-}
+} 
 
 void erase_flash_pages()
 {
@@ -3959,6 +3884,7 @@ static struct bt_conn_auth_info_cb conn_auth_info_callbacks = {
 		 return 0;
 	 }
 	 LOG_INF("Bluetooth initialized");
+     LOG_INF("UPDATE UART PART");
      LOG_INF("**********************************CHANGES MADE ON 17-10-25 FOR MULTILINK************************************");
 
      // Initialize mutexes for multilink
