@@ -1,0 +1,5 @@
+board:
+  name: custom_rx_nrf52833
+  vendor: embel
+  socs:
+    - name: nrf52833
