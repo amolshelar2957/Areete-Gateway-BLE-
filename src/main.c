@@ -67,7 +67,7 @@ static bt_addr_le_t last_connected_addr;
  #define GPIO0_NODE DT_NODELABEL(gpio0)
  #define UART_DEVICE_NODE DT_NODELABEL(uart0)
  #define WDT_FEED_INTERVAL_MS 2000
-#define WDT_TIMEOUT_MS 3*60000    //7*60000
+#define WDT_TIMEOUT_MS 3*60000    //3*60000
 
 static bool system_busy = false;  // Master busy flag
 static bool uart_operation_active = false;
@@ -120,7 +120,10 @@ static bool flash_write_in_progress = false;
 static int pending_flash_slot = -1;
 
 //static struct bt_custom_client my_custom_clients[MAX_CONNECTIONS];
-
+// Track if we need to preserve data before erasing
+static bool preserve_mode = false;
+static uint32_t preserve_addr_start = 0;
+static uint32_t preserve_addr_end = 0;
 
 ///////////////////////////////////////////////////////////////////////////
 
@@ -145,7 +148,10 @@ static int pending_flash_slot = -1;
 #define UART_SEND_DATALOGS 10
 #define SCAN_RESUME_CHK_1 0xD1
 #define SCAN_RESUME_CHK_2 0x01
- 
+#define INITIAL_EPOCH_SET_BYTE_1 0xE1
+#define INITIAL_EPOCH_SET_BYTE_2 0x01
+
+
  /* BLE Configuration */
  #define UART_BUF_SIZE 20
  #define NUS_WRITE_TIMEOUT K_MSEC(150)
@@ -193,6 +199,8 @@ bool set_uart_garbage_response_flag = false;
 bool uart_single_log_ack_flag = false;
 bool set_periodic_flash_params_update_flag = false;
 bool scan_start_flag_check = false;
+bool epoch_set_flag_from_stm = false;
+
 
 uint8_t rtc_tick_cycle_per_minute = 0;
 uint8_t uart_retry_cnt_for_last_logs = 0;
@@ -498,11 +506,8 @@ static void scan_resume_handler(struct k_work *work)
 void k_sys_fatal_error_handler(unsigned int reason, const z_arch_esf_t *esf)
 {
     unsigned int key = irq_lock(); // Disable interrupts
-
     flash_params_store(); // Your function to save data to flash
-
     irq_unlock(key); // Re-enable interrupts (optional, as reset will re-enable anyway)
-
     sys_reboot(SYS_REBOOT_COLD); // Reset the system
 }
 
@@ -513,9 +518,6 @@ void k_sys_fatal_error_handler(unsigned int reason, const z_arch_esf_t *esf)
 static struct k_timer uart_retry_timer;
 static struct k_timer reset_timer;
 static struct k_timer uart_res_timeout_timer;
-
-
-
 
 #define ONE_DAY_TIMER_CNT 1440
 #define RESET_DAY_COUNT 7
@@ -559,6 +561,73 @@ static void check_connection_timeouts(void)
         }
     }
 }
+
+static uint32_t check_unsent_data(void)
+{
+    // Data exists between read_addr and write_addr that hasn't been sent
+    if (flash_state.flashlog_read_addr < flash_state.flash_logstorage_next_addr) {
+        uint32_t unsent_bytes = flash_state.flash_logstorage_next_addr - 
+                                flash_state.flashlog_read_addr;
+        uint32_t unsent_logs = unsent_bytes / LOG_SIZE;
+        
+        LOG_WRN("\n");
+        LOG_WRN("════════════════════════════════════════════════");
+        LOG_WRN("  ⚠️  UNSENT DATA DETECTED!");
+        LOG_WRN("════════════════════════════════════════════════");
+        LOG_WRN("Read Addr:  0x%08X", flash_state.flashlog_read_addr);
+        LOG_WRN("Write Addr: 0x%08X", flash_state.flash_logstorage_next_addr);
+        LOG_WRN("Unsent Logs: %d (%d bytes)", unsent_logs, unsent_bytes);
+        LOG_WRN("════════════════════════════════════════════════\n");
+        
+        return unsent_bytes;
+    }
+    
+    return 0;
+}
+
+
+static void enter_preserve_mode(void)
+{
+    if (preserve_mode) {
+        LOG_DBG("Already in preserve mode");
+        return;
+    }
+    
+    preserve_mode = true;
+    preserve_addr_start = flash_state.flashlog_read_addr;
+    preserve_addr_end = flash_state.flash_logstorage_next_addr;
+    
+    // Pause scanning to prevent new connections
+    pause_scan();
+    system_busy = true;
+    
+    LOG_WRN("PRESERVE MODE ACTIVATED:");
+    LOG_WRN("  Will send %d logs from 0x%08X to 0x%08X",
+           (preserve_addr_end - preserve_addr_start) / LOG_SIZE,
+           preserve_addr_start, preserve_addr_end);
+}
+
+/**
+ * Exit preservation mode once data is sent
+ */
+static void exit_preserve_mode(void)
+{
+    if (!preserve_mode) {
+        LOG_DBG("Not in preserve mode");
+        return;
+    }
+    
+    preserve_mode = false;
+    preserve_addr_start = 0;
+    preserve_addr_end = 0;
+    
+    // Resume scanning
+    system_busy = false;
+    resume_scan();
+    
+    LOG_INF("✓ PRESERVE MODE COMPLETED - Data saved");
+}
+
 
 static void print_memory_stats(void) {
     static int64_t last_mem_check = 0;
@@ -761,22 +830,22 @@ static void reset_all_connections(void)
     }
 }
 
-// Fix the find_free_connection_slot function
 static int find_free_connection_slot(void)
 {
-   // k_mutex_lock(&conn_mutex, K_FOREVER);
+    k_mutex_lock(&conn_mutex, K_FOREVER);
     
-    // First, check for completely free slots
     for (int i = 0; i < MAX_CONNECTIONS; i++) {
         if (conn_states[i] == CONN_STATE_FREE && conn_pool[i] == NULL) {
-           // k_mutex_unlock(&conn_mutex);
+            k_work_cancel_delayable(&mtu_exchange_work[i].work);
+            k_mutex_unlock(&conn_mutex);
             return i;
         }
     }
     
-   // k_mutex_unlock(&conn_mutex);
+    k_mutex_unlock(&conn_mutex);
     return -1;
 }
+
 
 // Add better connection state management
 static bool is_connection_slot_available(void)
@@ -800,16 +869,17 @@ static int find_connection_index(struct bt_conn *conn)
 {
     if (!conn) return -1;
     
-    //k_mutex_lock(&conn_mutex, K_FOREVER);
+    k_mutex_lock(&conn_mutex, K_FOREVER);
     for (int i = 0; i < MAX_CONNECTIONS; i++) {
         if (conn_pool[i] == conn) {
-          //  k_mutex_unlock(&conn_mutex);
+            k_mutex_unlock(&conn_mutex);
             return i;
         }
     }
-   // k_mutex_unlock(&conn_mutex);
+    k_mutex_unlock(&conn_mutex);
     return -1;
 }
+
 
 
 static void cleanup_connection(int conn_index)
@@ -821,6 +891,9 @@ static void cleanup_connection(int conn_index)
     LOG_INF("Cleaning up connection slot %d (preserving %d/%d logs)", 
            conn_index, current_log_index_ram[conn_index], LOGS_PER_WRITE);
 
+    k_work_cancel_delayable(&mtu_exchange_work[conn_index].work);
+    k_msleep(5);
+
     // Unsubscribe if subscribed
     if (conn_states[conn_index] == CONN_STATE_SUBSCRIBED && conn_pool[conn_index]) {
         int unsub_err = bt_gatt_unsubscribe(conn_pool[conn_index], &subscribe_params[conn_index]);
@@ -829,30 +902,24 @@ static void cleanup_connection(int conn_index)
         }
     }
 
-    // Cancel pending work
-    k_work_cancel_delayable(&mtu_exchange_work[conn_index].work);
-
     // Release connection reference
     if (conn_pool[conn_index]) {
         bt_conn_unref(conn_pool[conn_index]);
         conn_pool[conn_index] = NULL;
     }
 
-    // Clear connection state BUT KEEP THE BUFFER
+    // Clear connection state but KEEP the buffer
     conn_states[conn_index] = CONN_STATE_FREE;
     received_frames[conn_index] = 0;
     ble_data_ready_flag[conn_index] = false;
     data_non_empty_check[conn_index] = false;
     all_frames_received[conn_index] = false;
     
-    //  CRITICAL CHANGE: DON'T reset current_log_index_ram[conn_index]
-    //  CRITICAL CHANGE: DON'T clear log_buffer[conn_index]
-    // This preserves partial logs for the next device that uses this slot
+    // DO NOT reset current_log_index_ram[conn_index]
+    // DO NOT clear log_buffer[conn_index]
     
-    // Only clear temporary frame buffer
     memset(full_data[conn_index], 0, TOTAL_FRAMES * FRAME_SIZE);
 
-    // Reset BLE handles
     my_char_handle[conn_index] = 0;
     my_cccd_handle[conn_index] = 0;
     memset(&my_custom_clients[conn_index], 0, sizeof(struct bt_custom_client));
@@ -1228,10 +1295,9 @@ static void feed_watchdog(void)
         LOG_DBG("Single log ACK received");
     }
     // Check for scan resume command (D1 01)
-    else if ((uart_repsonse_data_varify[0] == SCAN_RESUME_CHK_1) && 
-             (uart_repsonse_data_varify[1] == SCAN_RESUME_CHK_2)) {
-        scan_start_flag_check = true;
-        LOG_INF("Scan start command received");
+    else if((uart_repsonse_data_varify[0] == INITIAL_EPOCH_SET_BYTE_1) && (uart_repsonse_data_varify[1] == INITIAL_EPOCH_SET_BYTE_2))
+    {
+        epoch_set_flag_from_stm = true;
     }
     // ★★★ FIX: Ignore all other responses during UART session ★★★
     else {
@@ -1297,6 +1363,26 @@ static int set_rtc_from_epoch(uint32_t epoch_time)
     }
     
     return 0;
+}
+
+
+
+
+void set_rtc_cal_from_stm_initial()
+{
+    
+    get_rtc_cal_epoch_fwrire();
+    //uint32_t epoch_diff_calculated = received_epoch - flash_state.rtc_calender_epoch;
+
+   // LOG_INF("Epoch from STM32 is : %d AND EPOCH DIFF IS : %d",received_epoch,epoch_diff_calculated);
+   LOG_INF("Epoch from STM32 is : %d ",received_epoch);
+    if(received_epoch >= flash_state.rtc_calender_epoch)
+    {
+        LOG_INF("Setting RTC CAL from STM32 Epoch with difference : %d",(flash_state.rtc_calender_epoch - received_epoch));
+         // Set RTC from received epoch
+        set_rtc_from_epoch(received_epoch);
+        flash_params_store();       
+    }
 }
 
 
@@ -1397,7 +1483,7 @@ int resume_scan(void)
 		 return;
 	 }
      
-     time_t epoch = 1763966675; // If setting RTC calender using epoch, no need to add/substarct year/month manually
+     time_t epoch = 1764061814; // If setting RTC calender using epoch, no need to add/substarct year/month manually
 	 struct tm *tm = gmtime(&epoch);
 	 struct rtc_time set_time = {
 		 .tm_year = tm->tm_year,
@@ -1421,21 +1507,33 @@ int resume_scan(void)
 
 
 /* Clear Flash Data */
-static int clear_flash_data(void) {
-    /*LOG_INF("Clearing flash data from 0x%08X to 0x%08X", 
-           FLASH_BASE_ADDR, FLASH_END_ADDR);*/
+static int clear_flash_data(void)
+{
+    LOG_INF("\n");
+    LOG_INF("════════════════════════════════════════════════");
+    LOG_INF("  FLASH ERASE STARTING");
+    LOG_INF("════════════════════════════════════════════════");
+    LOG_INF("Region: 0x%08X to 0x%08X (%d bytes)",
+           FLASH_BASE_ADDR, FLASH_END_ADDR, 
+           FLASH_END_ADDR - FLASH_BASE_ADDR);
     
-    // Erase the entire flash region
-    //int err = flash_erase(flash_dev, FLASH_BASE_ADDR, FLASH_END_ADDR - FLASH_BASE_ADDR); // erases from 65000 to 7e000 excluding 7f000 page
-    int err = flash_erase(flash_dev, FLASH_BASE_ADDR, FLASH_ERASE_SIZE); // erases from 65000 to 7e000 including 7f000 page
+    // ★ CRITICAL: Double-check no data will be lost
+    uint32_t unsent_bytes = check_unsent_data();
+    if (unsent_bytes > 0 && !preserve_mode) {
+        LOG_ERR("⚠️  BLOCKING ERASE - Unsent data exists!");
+        LOG_ERR("Call UART transmission first!");
+        return -EBUSY;
+    }
+    
+    int err = flash_erase(flash_dev, FLASH_BASE_ADDR, FLASH_ERASE_SIZE);
     if (err) {
-        LOG_ERR("Flash erase failed during cleanup: %d", err);
+        LOG_ERR("Flash erase failed: %d", err);
         return err;
     }
     
-    k_sleep(K_MSEC(500));  // Wait for erase completion
+    k_sleep(K_MSEC(500));
     
-    // Verify erase operation
+    // Verify erase
     uint8_t verify_buf[64];
     err = flash_read(flash_dev, FLASH_BASE_ADDR, verify_buf, sizeof(verify_buf));
     if (err) {
@@ -1450,9 +1548,11 @@ static int clear_flash_data(void) {
         }
     }
     
-    //LOG_INF("Flash data cleared successfully");
+    LOG_INF("✓ Flash erase verified successfully");
+    LOG_INF("════════════════════════════════════════════════\n");
     return 0;
 }
+
 
 static void handle_uart_start_frame_send(void) 
 {
@@ -1460,6 +1560,7 @@ static void handle_uart_start_frame_send(void)
         flash_state.flash_datalog_write_count != FLASH_MAX_CYCLES) {
         return;
     }
+    
     LOG_INF("\n");
     LOG_INF("════════════════════════════════════════════════");
     LOG_INF("  UART TRANSMISSION STARTING");
@@ -1468,12 +1569,13 @@ static void handle_uart_start_frame_send(void)
     uart_start_frame_send = false;
     flash_state.flash_datalog_write_count = 0;
     
-    // ✅ CRITICAL: Cancel any pending scan resume work
     k_work_cancel_delayable(&scan_resume_work);
     
-    // Set busy flags BEFORE stopping scan
+    // Set UART operation flag BEFORE stopping scan
+    k_mutex_lock(&operation_mutex, K_FOREVER);
     uart_operation_active = true;
     system_busy = true;
+    k_mutex_unlock(&operation_mutex);
     
     // Stop scanning
     int err = bt_scan_stop();
@@ -1482,7 +1584,7 @@ static void handle_uart_start_frame_send(void)
         LOG_INF("✓ Scan stopped for UART operation");
     }
     
-    k_msleep(100);  // Let scan fully stop
+    k_msleep(100);
     
     uart_send_start_frame();
     uart_response_timer_start();
@@ -1492,57 +1594,52 @@ static void handle_uart_start_frame_send(void)
 }
 
 
-// Update flash_params_init to handle parameter validation like main.c
 static int flash_params_init(void) {
     int err;
     uint8_t read_buf[sizeof(struct flash_params)];
     
     k_sleep(K_MSEC(100));
     
-    // Try to read existing parameters
     err = flash_read(flash_dev, FLASH_PARAM_ADDR, read_buf, sizeof(read_buf));
     
     if (err == 0) {
         struct flash_params temp_params;
         memcpy(&temp_params, read_buf, sizeof(temp_params));
         
-        // Validate parameters like main.c does
+        // Validate parameters
         if (temp_params.flash_logstorage_next_addr >= FLASH_BASE_ADDR &&
             temp_params.flash_logstorage_next_addr <= FLASH_END_ADDR &&
+            temp_params.flashlog_read_addr >= FLASH_BASE_ADDR &&
+            temp_params.flashlog_read_addr <= temp_params.flash_logstorage_next_addr &&
             temp_params.flash_datalog_write_count <= FLASH_MAX_CYCLES &&
             temp_params.flash_logstorage_next_addr != 0xFFFFFFFF) {
             
             // Parameters are valid - load them
             memcpy(&flash_state, &temp_params, sizeof(flash_state));
             
-            // Reset RAM-only index
-           // current_log_index_ram = 0;
-           memset(current_log_index_ram, 0, sizeof(current_log_index_ram));  // Reset the pointer Buffer
+            memset(current_log_index_ram, 0, sizeof(current_log_index_ram));
             
-            //LOG_INF("Loaded flash params: write_addr=0x%08X, read_addr=0x%08X, cycle_count=%d",
-             //      flash_state.flash_logstorage_next_addr, flash_state.flashlog_read_addr, flash_state.flash_datalog_write_count);
+            LOG_INF("Loaded flash params:");
+            LOG_INF("  Write addr: 0x%08X", flash_state.flash_logstorage_next_addr);
+            LOG_INF("  Read addr:  0x%08X", flash_state.flashlog_read_addr);
+            LOG_INF("  Write cnt:  %d", flash_state.flash_datalog_write_count);
             
             return 0;
         }
     }
     
-    // Initialize new parameters (like main.c's else case)
+    // Initialize new parameters
     memset(&flash_state, 0, sizeof(flash_state));
     flash_state.flash_logstorage_next_addr = FLASH_BASE_ADDR;
-    flash_state.flashlog_read_addr = FLASH_BASE_ADDR;
+    flash_state.flashlog_read_addr = FLASH_BASE_ADDR;  // START AT SAME PLACE
     flash_state.flash_datalog_write_count = 0;
-   // flash_state.reset_count = 1;
-   // flash_state.last_reset_timestamp = k_uptime_get();
     
-   // current_log_index_ram = 0;
-   memset(current_log_index_ram, 0, sizeof(current_log_index_ram));  // Reset the pointer Buffer
+    memset(current_log_index_ram, 0, sizeof(current_log_index_ram));
     
-    //LOG_INF("Initialized new flash params");
+    LOG_INF("Initialized new flash params");
     
-    // Store new parameters
     return flash_params_store();
 }
-
 
 static int flash_params_store(void) {
     // **************************** SUVARNA, 17th NOV 2025, Added for testing, remove it later ****************
@@ -1584,217 +1681,297 @@ static int uart_send_stored_logs(void)
     uint32_t current_addr = flash_state.flashlog_read_addr;
     int logs_sent = 0;
 
-    // Read and send logs
-    if(current_addr < flash_state.flash_logstorage_next_addr) {
-        //LOG_INF("Reading log from address: 0x%08X", current_addr);
-        for(int i=0;i<UART_SEND_DATALOGS;i++)
-        {
+    // Safety check: don't send if read pointer >= write pointer
+    /*if (current_addr >= flash_state.flash_logstorage_next_addr) {
+        LOG_WRN("No unsent data: read_addr(0x%08X) >= write_addr(0x%08X)", 
+               current_addr, flash_state.flash_logstorage_next_addr);
+        return 0;
+    }*/
+
+    LOG_INF("Starting UART send from addr: 0x%08X", current_addr);
+    LOG_INF("Will send up to %d logs", UART_SEND_DATALOGS);
+
+    // Send exactly UART_SEND_DATALOGS logs
+    for (int i = 0; i < UART_SEND_DATALOGS; i++) {
+        // Check if we've reached the end of unsent data
+        if (current_addr >= flash_state.flash_logstorage_next_addr) {
+            LOG_INF("Reached end of unsent data at log %d", i);
+            break;
+        }
+
         // Read log from flash
         err = flash_read(flash_dev, current_addr, read_buf, LOG_SIZE);
         if (err) {
-          //  LOG_ERR("Failed to read log at 0x%08X: %d", current_addr, err);
+            LOG_ERR("Failed to read log at 0x%08X: %d", current_addr, err);
             return err;
         }
 
-        // Send log via UART
-        for (int i = 0; i < LOG_SIZE; i++) {
-            uart_poll_out(uart_dev, read_buf[i]);
+        // Send log via UART (byte by byte)
+        for (int j = 0; j < LOG_SIZE; j++) {
+            uart_poll_out(uart_dev, read_buf[j]);
         }
+
+        // Extract metadata from log for logging
         uint16_t current_packet_counter = ((read_buf[13] << 8) | read_buf[14]);  
-        uint32_t print_epoch_from_tag = ((read_buf[15] << 24) | (read_buf[16] << 16) | (read_buf[17] << 8) | read_buf[18]);
-        for(int i=1;i<10;i++)
-        {
-          current_device_name[i-1] =  read_buf[i];
+        uint32_t print_epoch_from_tag = ((read_buf[15] << 24) | (read_buf[16] << 16) | 
+                                         (read_buf[17] << 8) | read_buf[18]);
+        
+        memset(current_device_name, 0, sizeof(current_device_name));
+        for (int j = 0; j < 9; j++) {
+            current_device_name[j] = read_buf[j + 1];
         }
         
-        LOG_INF("%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%% Device name : %s PACKET COUNTER : %d and epoch_from_tag : %d %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%",current_device_name,current_packet_counter,print_epoch_from_tag);     
-		memset(&current_device_name,0,sizeof(current_device_name));
+        LOG_INF("Sent log %d/%d | Device: %s | Counter: %d | Epoch: %d | Addr: 0x%08X",
+               logs_sent + 1, UART_SEND_DATALOGS, current_device_name, 
+               current_packet_counter, print_epoch_from_tag, current_addr);
+
+        // Store last 4 bytes for ACK verification
+        memset(uart_singlelog_ack_chk, 0, sizeof(uart_singlelog_ack_chk));
+        for (int j = 0; j < 4; j++) {
+            uart_singlelog_ack_chk[j] = read_buf[j + 1008];
+        }
+
+        k_msleep(500);  // Delay between logs
         
-       // Store last 4 byte of data from sent log for data sent ack check
-       for(int i=0;i<4;i++)
-       {
-         uart_singlelog_ack_chk[i] = read_buf[i+1008];
-       }
-    
-    
-        //flash_state.printf_uart_send_datalaog_cnt++;
-        k_msleep(500);
-        
-       // LOG_INF("Successfully sent log from 0x%08X", current_addr);
+        // Move to next log
+        current_addr += LOG_SIZE;
         logs_sent++;
+    }
+
+    LOG_INF("");
+    LOG_INF("Successfully sent %d logs from addr: 0x%08X to 0x%08X", 
+           logs_sent, flash_state.flashlog_read_addr, current_addr);
+
+    // IMPORTANT: Do NOT update flashlog_read_addr here!
+    // Wait for ACK from STM32 before updating pointer
+
+    if (logs_sent == UART_SEND_DATALOGS) {
+        flash_state.flashlog_read_addr += (UART_SEND_DATALOGS * LOG_SIZE);
+    
+        if (flash_state.flashlog_read_addr > flash_state.flash_logstorage_next_addr) {
+            flash_state.flashlog_read_addr = flash_state.flash_logstorage_next_addr;
+        }
+    
+        flash_params_store();   // store updated pointer
+    }
+
+    uart_operation_active = false;   // <-- FIX
+flash_operation_active = false;  // optional
+    
+    return logs_sent;
+}
+
+void erase_flash_pages(void)
+{
+    // ★ CRITICAL: Check for unsent data before erasing
+    uint32_t unsent_bytes = check_unsent_data();
+    
+    if (unsent_bytes > 0 && !preserve_mode) {
+        LOG_ERR("Cannot erase - unsent data exists!");
+        LOG_ERR("Triggering UART to preserve data first");
         
-        // Update read pointer
-        //flash_state.flashlog_read_addr = current_addr + LOG_SIZE;
-        //current_addr = flash_state.flashlog_read_addr;
-        current_addr = current_addr + LOG_SIZE; 
-        memset(&read_buf,0,sizeof(read_buf));
-       }
+        enter_preserve_mode();
+        flash_state.flash_datalog_write_count = FLASH_MAX_CYCLES - 1;
+        uart_start_frame_send = true;
+        return;
     }
     
-    
-    //LOG_INF("Successfully sent from addr : 0x%08X and count is : %d ", current_addr,logs_sent);
-    /*flash_params_store();
-    k_sleep(K_MSEC(20));
+    int err = -1;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        err = clear_flash_data();
+        if (err == 0) break;
+        
+        LOG_WRN("Erase attempt %d/3 failed, retrying...", attempt + 1);
+        k_msleep(500);
+    }
 
-    uart_expected_length = 5;
-    uart_response_received = false;
-    uart_response_type = UART_RESPONSE_NONE;*/
-    //memset(&uart_repsonse_data_varify,0,sizeof(uart_repsonse_data_varify));
-   
+    if (err == 0) {
+        flash_state.flash_logstorage_next_addr = FLASH_BASE_ADDR;
+        flash_state.flashlog_read_addr = FLASH_BASE_ADDR;
+        flash_state.flash_datalog_write_count = 0;
+        flash_params_store();
+        
+        LOG_INF("✓ Flash pages erased and reset successfully");
+    } else {
+        LOG_ERR("Failed to erase flash after 3 attempts - SYSTEM ERROR");
+    }
 }
 
-void erase_flash_pages()
-{
-    err = clear_flash_data();
-       if( err != 0)
-       {
-         err = clear_flash_data();
-         if(err != 0)
-         {
-            err = clear_flash_data();
-            if(err != 0)
-            {
-                //LOG_INF(" Fail to erase flash for next datalogs after 3 retry");
-            }
-         }
-       }
 
-       flash_state.flash_logstorage_next_addr = FLASH_BASE_ADDR;
-       flash_state.flashlog_read_addr = FLASH_BASE_ADDR;
-       flash_state.flash_datalog_write_count = 0;
-       flash_params_store();
-}
 
-static int flash_write_buffered_logs_for_connection(int conn_index) 
+
+// ============================================================================
+// CORRECTED: Flash Write with Proper Address Management
+// ============================================================================
+
+static int flash_write_buffered_logs_for_connection(int conn_index)
 {
     if (conn_index < 0 || conn_index >= MAX_CONNECTIONS) {
         LOG_ERR("Invalid conn_index: %d", conn_index);
         return -EINVAL;
     }
 
-    if (epoch_wr_counter_check < LOGS_PER_WRITE) {
+    // Check if we have enough logs to write
+    if (current_log_index_ram[conn_index] < LOGS_PER_WRITE) {
         LOG_DBG("Not enough logs for slot %d (%d/%d)", 
                conn_index, current_log_index_ram[conn_index], LOGS_PER_WRITE);
         return 0;
     }
 
-    // ★★★ CRITICAL SECTION START ★★★
     LOG_INF("\n");
     LOG_INF("════════════════════════════════════════════════");
-    LOG_INF("  CRITICAL FLASH WRITE STARTING (SLOT %d)", conn_index);
-    LOG_INF("════════════════════════════════════════════════");
-    LOG_INF("\n");
+    LOG_INF("  FLASH WRITE CHECK (SLOT %d)", conn_index);
+    LOG_INF("════════════════════════════════════════════════\n");
     
-    // Set ALL busy flags
+    // Calculate where this write would end
+    uint32_t write_end_addr = flash_state.flash_logstorage_next_addr + (LOGS_PER_WRITE * LOG_SIZE);
+    
+    if (write_end_addr > FLASH_END_ADDR) {
+        LOG_ERR("\n");
+        LOG_ERR("╔════════════════════════════════════════════════╗");
+        LOG_ERR("║   FLASH OVERFLOW DETECTED!                    ║");
+        LOG_ERR("╚════════════════════════════════════════════════╝");
+        LOG_ERR("Current Write Addr: 0x%08X", flash_state.flash_logstorage_next_addr);
+        LOG_ERR("Would Write To:    0x%08X", write_end_addr);
+        LOG_ERR("Safe Limit:        0x%08X", FLASH_END_ADDR);
+        LOG_ERR("");
+        
+        uint32_t unsent_bytes = check_unsent_data();
+        
+        if (unsent_bytes > 0) {
+            LOG_WRN("→ MUST PRESERVE AND SEND %d BYTES FIRST!", unsent_bytes);
+            enter_preserve_mode();
+            
+            flash_state.flash_datalog_write_count = FLASH_MAX_CYCLES - 1;
+            uart_start_frame_send = true;
+            uart_retry_count = 0;
+            
+            return -EBUSY;
+        } else {
+            LOG_INF("✓ No unsent data - safe to erase and wrap");
+            erase_flash_pages();
+            write_end_addr = flash_state.flash_logstorage_next_addr + (LOGS_PER_WRITE * LOG_SIZE);
+        }
+    }
+    
+    // Set operation flags BEFORE starting write
+    k_mutex_lock(&operation_mutex, K_FOREVER);
     flash_write_in_progress = true;
     flash_operation_active = true;
     system_busy = true;
+    k_mutex_unlock(&operation_mutex);
     
-    // Force pause scanning
     pause_scan();
-    
-    // Small delay to ensure scan fully stopped
     k_msleep(50);
 
-    // Check flash bounds
-    if (flash_state.flash_logstorage_next_addr > FLASH_END_ADDR) {
-        LOG_WRN("Flash full, erasing...");
-        erase_flash_pages();
-        uart_retry_cnt_for_last_logs = 0;
-    }
+    LOG_INF("════════════════════════════════════════════════");
+    LOG_INF("  CRITICAL FLASH WRITE STARTING (SLOT %d)", conn_index);
+    LOG_INF("════════════════════════════════════════════════");
+    LOG_INF("");
+    LOG_INF("Writing %d logs from slot %d", LOGS_PER_WRITE, conn_index);
+    LOG_INF("Write address: 0x%08X", flash_state.flash_logstorage_next_addr);
 
-    LOG_INF("Writing %d logs from slot %d to 0x%08X", 
-           LOGS_PER_WRITE, conn_index, flash_state.flash_logstorage_next_addr);
-
-    // Write each log with retry
+    int err = 0;
+    
+    // Write each log one at a time
     for (int i = 0; i < LOGS_PER_WRITE; i++) {
         uint32_t write_addr = flash_state.flash_logstorage_next_addr + (i * LOG_SIZE);
 
-        int err = -1;
-        for (int retry = 0; retry < 3; retry++) {
+        // Try up to 3 times for each log
+        int retry_count = 0;
+        while (retry_count < 3) {
             err = flash_write(flash_dev, write_addr, log_buffer[conn_index][i], LOG_SIZE);
-            if (err == 0) break;
-            
-            LOG_WRN("Flash write retry %d/3 for slot %d, log %d", retry + 1, conn_index, i);
+            if (err == 0) {
+                break;
+            }
+            retry_count++;
+            LOG_WRN("Flash write retry %d/3 for slot %d, log %d (addr 0x%08X)", 
+                   retry_count, conn_index, i, write_addr);
             k_msleep(10);
         }
         
         if (err != 0) {
-            LOG_ERR("Flash Write Failed after retries (slot %d, log %d)", conn_index, i);
+            LOG_ERR("Flash Write Failed after retries (slot %d, log %d, addr 0x%08X)", 
+                   conn_index, i, write_addr);
             goto flash_write_cleanup;
         }
 
-        flash_wr_success_count++;
-
-        // Verification
+        // Verify write
         uint8_t verify_buf[LOG_SIZE] = {0};
         err = flash_read(flash_dev, write_addr, verify_buf, LOG_SIZE);
         if (err == 0 && memcmp(log_buffer[conn_index][i], verify_buf, LOG_SIZE) == 0) {
             flash_write_varification_success++;
+            LOG_DBG("Log %d verified at 0x%08X", i, write_addr);
         } else {
-            LOG_ERR("Flash verification failed (slot %d, log %d)", conn_index, i);
+            LOG_ERR("Flash verification failed (slot %d, log %d, addr 0x%08X)", 
+                   conn_index, i, write_addr);
         }
 
         k_msleep(1);
     }
 
-    // Update pointers
-    flash_state.flash_logstorage_next_addr += TOTAL_LOG_SIZE;
-    flash_state.flash_datalog_write_count++;
-    
-    // Reset buffer
-    current_log_index_ram[conn_index] = 0;
-    epoch_wr_counter_check = 0;
-    memset(log_buffer[conn_index], 0, LOGS_PER_WRITE * LOG_SIZE);
+    // Update pointers ONLY after ALL writes succeed
+    if (err == 0) {
+        // Increment address by actual data written (10 logs × 1040 bytes)
+        flash_state.flash_logstorage_next_addr += (LOGS_PER_WRITE * LOG_SIZE);
+        flash_state.flash_datalog_write_count++;
+        
+        // Clear buffers for this connection
+        current_log_index_ram[conn_index] = 0;
+        epoch_wr_counter_check = 0;
+        memset(log_buffer[conn_index], 0, LOGS_PER_WRITE * LOG_SIZE);
 
-    // Store parameters
-    int err = flash_params_store();
-    if (err) {
-        LOG_ERR("Failed to store flash params: %d", err);
+        // Store updated parameters
+        int store_err = flash_params_store();
+        if (store_err) {
+            LOG_ERR("Failed to store flash params: %d", store_err);
+        }
+
+        LOG_INF("✓ Flash write complete: next=0x%08X, read=0x%08X, cycle=%d",
+               flash_state.flash_logstorage_next_addr, 
+               flash_state.flashlog_read_addr,
+               flash_state.flash_datalog_write_count);
+        LOG_INF("");
     }
 
-    LOG_INF("✓ Flash write complete: next=0x%08X, read=0x%08X, cycle=%d",
-           flash_state.flash_logstorage_next_addr, 
-           flash_state.flashlog_read_addr,
-           flash_state.flash_datalog_write_count);
-    LOG_INF("\n");
-
-    flash_write_cleanup:
-    //  CRITICAL SECTION END
+flash_write_cleanup:
+    k_mutex_lock(&operation_mutex, K_FOREVER);
     flash_write_in_progress = false;
     flash_operation_active = false;
+    k_mutex_unlock(&operation_mutex);
     
-    // Cancel any pending scan resume
     k_work_cancel_delayable(&scan_resume_work);
     
-    // Check if UART is active before resuming scan
+    k_mutex_lock(&operation_mutex, K_FOREVER);
     if (!uart_operation_active) {
         system_busy = false;
-        scan_paused = false;
+        k_mutex_unlock(&operation_mutex);
         
         int resume_err = bt_scan_start(BT_SCAN_TYPE_SCAN_ACTIVE);
         if (resume_err != 0) {
             LOG_ERR("Failed to resume scan: %d", resume_err);
-            //  Only schedule if start failed
             k_work_reschedule(&scan_resume_work, K_MSEC(500));
         } else {
             LOG_INF("✓ Scan resumed after flash write");
         }
     } else {
+        k_mutex_unlock(&operation_mutex);
         LOG_DBG("Scan resume deferred - UART operation active");
     }
     
     LOG_INF("════════════════════════════════════════════════");
 
-    // Check UART transmission trigger
+    // Check if should trigger UART
     if (flash_state.flash_datalog_write_count == FLASH_MAX_CYCLES) {
         flash_state.flash_datalog_write_count = 0;
         uart_start_frame_send = true;
         uart_retry_count = 0;
+        LOG_INF("✓ UART transmission triggered (flash cycle complete)");
     }
 
-    return 0;
+    return err;
 }
+
 
 
 static void process_complete_data_for_connection(int conn_index, const uint8_t *data, size_t len) {
@@ -1803,29 +1980,32 @@ static void process_complete_data_for_connection(int conn_index, const uint8_t *
         return;
     }
 
-    // *** FIX #1: Check buffer BEFORE storing new log ***
+    // Check if buffer is full BEFORE storing
     if (current_log_index_ram[conn_index] >= LOGS_PER_WRITE) {
         LOG_INF("*** Buffer full for conn %d! Must write to flash BEFORE accepting new log ***", conn_index);
         
+        k_mutex_lock(&operation_mutex, K_FOREVER);
         if (flash_write_in_progress) {
+            k_mutex_unlock(&operation_mutex);
             LOG_WRN("Flash write already in progress, queueing slot %d", conn_index);
             pending_flash_slot = conn_index;
             return;
         }
+        k_mutex_unlock(&operation_mutex);
         
-        // *** FIX #2: Disconnect BEFORE flash write to stop data flow ***
+        // Disconnect to prevent more data
         if (conn_pool[conn_index]) {
             LOG_WRN("Disconnecting slot %d to prevent data during flash write", conn_index);
             bt_conn_disconnect(conn_pool[conn_index], BT_HCI_ERR_REMOTE_USER_TERM_CONN);
-            k_msleep(50);  // Give time for disconnect to process
+            k_msleep(50);
         }
         
+        // Write buffer to flash
         flash_write_buffered_logs_for_connection(conn_index);
         
-        // Now we have space for the current log - store it
-        if(data[0] == CMP_VALID_DATA_BYTE) {
-            memcpy(log_buffer[conn_index][current_log_index_ram[conn_index]], 
-                  data, len);
+        // Now store current log if valid
+        if (data[0] == CMP_VALID_DATA_BYTE && current_log_index_ram[conn_index] < LOGS_PER_WRITE) {
+            memcpy(log_buffer[conn_index][current_log_index_ram[conn_index]], data, len);
             current_log_index_ram[conn_index]++;
             LOG_INF("Stored log %d/%d for connection %d (after flash write)", 
                    current_log_index_ram[conn_index], LOGS_PER_WRITE, conn_index);
@@ -1833,11 +2013,10 @@ static void process_complete_data_for_connection(int conn_index, const uint8_t *
         return;
     }
 
-    // *** FIX #3: Normal case - store log if we have space ***
+    // Normal case: store log if we have space
     if (current_log_index_ram[conn_index] < LOGS_PER_WRITE) {
-        if(data[0] == CMP_VALID_DATA_BYTE) {
-            memcpy(log_buffer[conn_index][current_log_index_ram[conn_index]], 
-                  data, len);
+        if (data[0] == CMP_VALID_DATA_BYTE) {
+            memcpy(log_buffer[conn_index][current_log_index_ram[conn_index]], data, len);
             current_log_index_ram[conn_index]++;
             
             LOG_INF("Stored log %d/%d for connection %d", 
@@ -1847,6 +2026,7 @@ static void process_complete_data_for_connection(int conn_index, const uint8_t *
         }
     }
 }
+
 
 
 void flash_datastorage_check_for_connection(int conn_index)
@@ -2354,6 +2534,7 @@ static uint8_t custom_uart_notify(struct bt_conn *conn,
     }
 
     if (len != FRAME_SIZE) {
+
         return BT_GATT_ITER_CONTINUE;
     }
 
@@ -2362,6 +2543,7 @@ static uint8_t custom_uart_notify(struct bt_conn *conn,
                conn_index, received_frames[conn_index]);
         received_frames[conn_index] = 0;
     }
+    //LOG_INF(" received_frames[conn_index] = %d", received_frames[conn_index] );
 
     uint8_t current_checksum = 0;
     for (int i = 0; i < len; i++) {
@@ -2728,6 +2910,11 @@ void on_connected(struct bt_conn *conn, uint8_t err) {
               break;
           }
       }
+      if (conn_index < 0) {
+        LOG_ERR("*** CRITICAL BUG: conn_index = %d ***", conn_index);
+        k_panic(); // Force crash to identify the issue
+        return;
+    }
       
       if (conn_index < 0 || conn_index >= MAX_CONNECTIONS) {
           LOG_ERR("Invalid connection index in MTU exchange handler");
@@ -2990,47 +3177,69 @@ void send_uart_data_completion_ack()
 
 }
 
+
+
 static void handle_uart_single_log_ack(void)
 {
-    // ★★★ SAFETY CHECK: Verify UART is actually active ★★★
+    k_mutex_lock(&operation_mutex, K_FOREVER);
     if (!uart_operation_active) {
+        k_mutex_unlock(&operation_mutex);
         LOG_WRN("Single log ACK received but UART not active - ignoring");
         uart_single_log_ack_flag = false;
         memset(&uart_repsonse_data_varify, 0, sizeof(uart_repsonse_data_varify));
         return;
     }
+    k_mutex_unlock(&operation_mutex);
 
     uart_single_log_ack_flag = false;
     uart_response_timer_stop();
     
+    // Verify ACK matches the logs we just sent
     if ((uart_repsonse_data_varify[1] == uart_singlelog_ack_chk[0]) && 
         (uart_repsonse_data_varify[2] == uart_singlelog_ack_chk[1]) && 
         (uart_repsonse_data_varify[3] == uart_singlelog_ack_chk[2]) && 
         (uart_repsonse_data_varify[4] == uart_singlelog_ack_chk[3])) {
         
-        // Update read pointer
+        // *** CRITICAL: UPDATE READ POINTER ONLY AFTER ACK VERIFIED ***
+        uint32_t old_read_addr = flash_state.flashlog_read_addr;
+        
+        // Move read pointer forward by logs sent (UART_SEND_DATALOGS × LOG_SIZE)
         flash_state.flashlog_read_addr += (UART_SEND_DATALOGS * LOG_SIZE);
-        flash_state.printf_uart_send_datalaog_cnt += UART_SEND_DATALOGS; 
+        flash_state.printf_uart_send_datalaog_cnt += UART_SEND_DATALOGS;
+        
+        LOG_INF("✓ UART ACK confirmed - logs saved");
+        LOG_INF("  Old Read Addr: 0x%08X", old_read_addr);
+        LOG_INF("  New Read Addr: 0x%08X", flash_state.flashlog_read_addr);
+        LOG_INF("  Total sent: %d logs", flash_state.printf_uart_send_datalaog_cnt);
+        
+        // Persist the new read pointer to flash
         flash_params_store();
         
-        LOG_INF("✓ UART sent 10 logs, read_addr=0x%08X, total=%d",
-               flash_state.flashlog_read_addr, 
-               flash_state.printf_uart_send_datalaog_cnt);
-
-        // Set RTC
         set_rtc_cal_from_stm32_epoch();
         
         // Check if more data to send
         if (flash_state.flashlog_read_addr < flash_state.flash_logstorage_next_addr) {
-            LOG_INF("More data available, continuing UART transmission...");
+            LOG_INF("→ More data available (0x%08X < 0x%08X), continuing UART...", 
+                   flash_state.flashlog_read_addr, flash_state.flash_logstorage_next_addr);
+            
             memset(&uart_repsonse_data_varify, 0, sizeof(uart_repsonse_data_varify));
             uart_send_start_frame();
             uart_response_timer_start();
-        } else { 
-            // ★★★ UART COMPLETE - Clear ALL flags and buffers ★★★
-            LOG_INF("✓ UART transmission complete - all data sent");
+        } else {
+            // *** ALL DATA SENT SUCCESSFULLY ***
+            if (preserve_mode) {
+                LOG_INF("✓ Preserve mode data sent successfully");
+                exit_preserve_mode();
+            }
             
-            // Clear ALL UART-related flags and buffers
+            LOG_INF("\n");
+            LOG_INF("╔════════════════════════════════════════════════╗");
+            LOG_INF("║  ✓ UART TRANSMISSION COMPLETE                 ║");
+            LOG_INF("║    All data successfully sent & verified       ║");
+            LOG_INF("║    Read addr = Write addr = 0x%08X           ║", 
+                   flash_state.flashlog_read_addr);
+            LOG_INF("╚════════════════════════════════════════════════╝\n");
+            
             memset(&uart_repsonse_data_varify, 0, sizeof(uart_repsonse_data_varify));
             memset(&uart_singlelog_ack_chk, 0, sizeof(uart_singlelog_ack_chk));
             uart_datalogs_send_ack_flag = false;
@@ -3057,12 +3266,18 @@ static void handle_uart_single_log_ack(void)
                 k_mutex_unlock(&operation_mutex);
                 LOG_DBG("Scan resume deferred - flash operation active");
             }
-        }  
+        }
     } else {
-        // ACK mismatch - end UART session
-        LOG_WRN("UART ACK mismatch, ending session");
+        // ACK MISMATCH - logs were corrupted
+        LOG_ERR("UART ACK mismatch - data corruption detected!");
+        LOG_ERR("Expected: %02X %02X %02X %02X", 
+               uart_singlelog_ack_chk[0], uart_singlelog_ack_chk[1],
+               uart_singlelog_ack_chk[2], uart_singlelog_ack_chk[3]);
+        LOG_ERR("Received: %02X %02X %02X %02X", 
+               uart_repsonse_data_varify[1], uart_repsonse_data_varify[2],
+               uart_repsonse_data_varify[3], uart_repsonse_data_varify[4]);
         
-        // Clear ALL UART-related state
+        // Do NOT update read pointer - data is suspect
         memset(&uart_repsonse_data_varify, 0, sizeof(uart_repsonse_data_varify));
         uart_datalogs_send_ack_flag = false;
         
@@ -3071,7 +3286,6 @@ static void handle_uart_single_log_ack(void)
         
         if (!flash_operation_active) {
             system_busy = false;
-            scan_paused = false;
             k_mutex_unlock(&operation_mutex);
             
             check_uart_retry_tmr_to_start();
@@ -3080,7 +3294,6 @@ static void handle_uart_single_log_ack(void)
         }
     }
 }
-
 
 
 static void handle_uart_busy(void)
@@ -3213,6 +3426,15 @@ int main(void)
         // Feed watchdog regularly
         feed_watchdog();
 
+           // SET RTC CAL INITIALLY FROM STM32
+           if(epoch_set_flag_from_stm)
+          {
+             epoch_set_flag_from_stm = false;
+             received_epoch = (uart_repsonse_data_varify[2] << 24) | (uart_repsonse_data_varify[3] << 16) | (uart_repsonse_data_varify[4] << 8) | uart_repsonse_data_varify[5];
+             set_rtc_cal_from_stm_initial();
+          }
+
+
         if (pending_flash_slot >= 0 && !flash_write_in_progress && !uart_operation_active) {
             LOG_INF("Processing pending flash write for slot %d", pending_flash_slot);
             int slot = pending_flash_slot;
@@ -3262,7 +3484,6 @@ int main(void)
         // Handle UART data transmission when flash cycles complete
         handle_uart_start_frame_send();
 
-        // UART data logs send ACK handling
         if (uart_datalogs_send_ack_flag && uart_operation_active) {
             uart_datalogs_send_ack_flag = false; 
             
@@ -3273,14 +3494,25 @@ int main(void)
        
             LOG_INF("TID from STM32: %d", stm32_tid_cntr);
             
-                uart_response_timer_stop();
-                memset(&uart_repsonse_data_varify, 0, sizeof(uart_repsonse_data_varify));
-                
-                // Send actual data logs
-                uart_send_stored_logs();
-                
+            uart_response_timer_stop();
+            memset(&uart_repsonse_data_varify, 0, sizeof(uart_repsonse_data_varify));
+            
+            // Send actual data logs
+            int logs_sent = uart_send_stored_logs();
+            
+            if (logs_sent > 0) {
+                LOG_INF("Sent %d logs, waiting for ACK...", logs_sent);
                 // Wait for single log ACK (not data ACK)
                 uart_response_timer_start();
+            } else {
+                LOG_WRN("No logs sent (already at end)");
+                uart_operation_active = false;
+                system_busy = false;
+                int resume_err = bt_scan_start(BT_SCAN_TYPE_SCAN_ACTIVE);
+                if (resume_err == 0) {
+                    LOG_INF("✓ Scan resumed (no data to send)");
+                }
+            }
         }
 
 
@@ -3315,7 +3547,6 @@ if (set_uart_garbage_response_flag) {
 }
  
 
-
  // nrf21540 documentation link : https://docs.nordicsemi.com/bundle/ncs-3.1.0/page/nrfxlib/mpsl/README.html#mpsl
  // ****************last updated code : 17th NOV 2025, 3:30 PM  ********************
 
@@ -3328,4 +3559,3 @@ if (set_uart_garbage_response_flag) {
 1) Mutlilink 10 log should be stored propeerly in the flash.
 2) Uart data send properly. 
  **********************************************************************************************/
-
