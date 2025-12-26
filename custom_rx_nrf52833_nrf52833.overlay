@@ -49,9 +49,12 @@
         status = "okay";
     };*/
 
-    zephyr,user {
-        xtal_1_gpios = <&gpio0 0 GPIO_ACTIVE_LOW>;
-        xtal_2_gpios = <&gpio0 1 GPIO_ACTIVE_LOW>;
+     zephyr,user {
+        xtal_1-gpios = <&gpio0 0 0>;
+        xtal_2-gpios = <&gpio0 1 0>;
+        rst-gpios = <&gpio0 18 0>;
+        nfc1-gpios = <&gpio0 9 0>;
+        nfc2-gpios = <&gpio0 10 0>;
     };
 
     rtc_emul {
